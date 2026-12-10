@@ -7,7 +7,7 @@ from pathlib import Path
 import torch
 from openwam.deploy.server import _build_argparser,resolve_deploy_args,build_server_from_config
 from .instruction import deploy_overrides
-from .controller import Controller,sample,relative,similarity
+from .controller import Controller,compare,fingerprint,sample,relative,similarity
 
 
 def install(server,mode,cfg,stream):
@@ -42,7 +42,7 @@ def install(server,mode,cfg,stream):
         start=time.perf_counter()
         if cuda:
             torch.cuda.reset_peak_memory_stats(device)
-        state.update(prop=conditions.get('proprio'),events=[],counts=dict(full=0,step=0,chunk=0))
+        state.update(prop=conditions.get('proprio'),events=[],counts=dict(full=0,step=0,chunk=0),rr={})
         result=generate(conditions)
         if cuda:
             torch.cuda.synchronize(device)
@@ -50,7 +50,7 @@ def install(server,mode,cfg,stream):
         stats = result.get("conditioning_kv_stats", {})
         if runtime is not None and not stats.get("kv_projection_pairs", 0) and not stats.get("static_hits", 0):
             raise RuntimeError("Instruction K/V runtime observed no cross-attention projections")
-        write(kind='plan',kv_mode=kv_mode,kv_refresh=os.environ.get("RR_KV_REFRESH","split"),**stats,chunk=state['serial'],wall_ms=wall,peak_bytes=torch.cuda.max_memory_allocated(device) if cuda else 0,**{k+'_count':v for k,v in state['counts'].items()})
+        write(kind='plan',kv_mode=kv_mode,kv_refresh=os.environ.get("RR_KV_REFRESH","split"),**stats,chunk=state['serial'],wall_ms=wall,peak_bytes=torch.cuda.max_memory_allocated(device) if cuda else 0,**{k+'_count':v for k,v in state['counts'].items()},**state['rr'])
         for info,marks in state['events']:
             times=[a.elapsed_time(b) for a,b in zip(marks,marks[1:])]
             write(**info,fingerprint_ms=times[0],validation_ms=times[1],compute_or_add_ms=times[2],total_stack_ms=sum(times))
@@ -83,6 +83,7 @@ def install(server,mode,cfg,stream):
         state['k']+=1
         x=(v.hidden_states,a.payload.x_action)
         schedule=state['schedule']
+        scales=(arch.video_scheduler.num_train_timesteps,arch.action_scheduler.num_train_timesteps)
         marks=[]
         def mark():
             if verbose and cuda:
@@ -93,16 +94,19 @@ def install(server,mode,cfg,stream):
         if k==0:
             sig=(state['prompt'],schedule,v.grid_height,v.grid_width,v.grid_frames,
                  tuple((tuple(t.shape),t.dtype,t.device) for t in x),v.context.shape,a.payload.context.shape)
-            ctrl.begin(sig,state['anchor'],torch.as_tensor(state['prop'],device=x[0].device),state['prompt'])
-        fp=(sample(x[1],cfg['sample_tokens']),x[1].float().mean(1).flatten(),
-            sample(x[0],cfg['sample_tokens']),*ctrl.condition)
-        sigma=tuple(t/n for t,n in zip(schedule[k],(arch.video_scheduler.num_train_timesteps,arch.action_scheduler.num_train_timesteps)))
+            # Each step is weighted by the share of both noise schedules it integrates.
+            sigmas=[tuple(t/n for t,n in zip(pair,scales)) for pair in schedule]
+            weights=[sum(abs(p-q) for p,q in zip(now,after)) for now,after in zip(sigmas,sigmas[1:])]
+            ctrl.begin(sig,state['anchor'],torch.as_tensor(state['prop'],device=x[0].device),state['prompt'],weights=weights)
+        fp=fingerprint((x[1],x[0]),cfg['sample_tokens'])
+        sigma=tuple(t/n for t,n in zip(schedule[k],scales))
         mark()
         entry,axis,info=ctrl.choose(k,sigma,fp,len(schedule)-1)
-        if mode=='trace':
-            entry,axis=None,'full'
+        if k==0:
+            state['rr']=dict(ctrl.meta)
         mark()
         if entry is None:
+            axis='full'
             v,a=dense(v,a,**kwargs)
             entry=ctrl.store(k,sigma,fp,x,(v.hidden_states,a.payload.x_action))
         else:
@@ -116,9 +120,8 @@ def install(server,mode,cfg,stream):
                     key=(ctrl.c,k-gap) if dim=='step' else (ctrl.c-gap,k)
                     if key not in ctrl.history:continue
                     old,oldfp=ctrl.history[key]
-                    sim=[similarity(s,t) for s,t in zip(fp,oldfp)]
-                    write(kind='pair',chunk=ctrl.c,k=k,axis=dim,gap=gap,
-                          cos=min(float(c) for c,d in sim),dev=max(float(d) for c,d in sim),
+                    cos,dev=compare(fp,oldfp)
+                    write(kind='pair',chunk=ctrl.c,k=k,axis=dim,gap=gap,cos=float(cos),dev=float(dev),
                           **{m+'_error':float(relative(y,b)) for m,y,b in zip(('video','action'),residual,old)},
                           **{m+'_cos':float(similarity(y,b)[0]) for m,y,b in zip(('video','action'),residual,old)},**ctrl.meta)
             if gap_grid:

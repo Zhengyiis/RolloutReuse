@@ -17,7 +17,7 @@ export RR_OUTPUT="$WAM_DATA/rr2d-kv-pilot-v1"
 mkdir -p "$RR_OUTPUT"
 ```
 
-Run K/V alone against the dense reference on the same saved observations. The following full-shape diagnostic preserves the matrix multiplication shape. A successful exit requires identical actions and velocity outputs. The second command exercises the actual split refresh with RR2D and records action and velocity deviations against dense inference. Choose RR_CONFIG explicitly if using previously calibrated OpenWAM thresholds.
+Run K/V alone against the dense reference on the same saved observations. The following full-shape diagnostic preserves the matrix multiplication shape. A successful exit requires identical actions and velocity outputs. The second command exercises the actual split refresh with RR2D and records action and velocity deviations against dense inference. Choose RR_CONFIG explicitly to use calibrated OpenWAM settings. Settings files fitted for the earlier threshold-based controller are rejected; calibrate again from rr2d/settings.json.
 
 ```bash
 export RR_CONFIG="${RR_CONFIG:-$PWD/rr2d/settings.json}"
@@ -66,10 +66,10 @@ In paired mode the reference bypasses both caches and uses the same observation 
 | RR2D mode | RR_KV | Computation |
 |---|---|---|
 | baseline | off | Dense reference |
-| baseline | lifetime | Instruction K/V only |
+| baseline | lifetime | Instruction cache only |
 | adaptive_2d | off | RR2D only |
 | adaptive_2d | lifetime | Combined |
 
-Each visited cross-attention module caches its projected, normalized text keys and projected values. Queries, masks and attention are current. With lifetime/split, its first visit in a new compatible plan refreshes the proprioceptive suffix. A repeated visit in that plan reuses the assembled pair. Prompt or layout changes invalidate entries and episode boundaries clear them. FastWAM's native video prefill and text encoder still run. OpenWAM's existing prompt embedding cache stays on across all four arms. RR_KV=plan is an optional within-plan control. Both K/V and residual entries consume device memory.
+Each visited cross-attention module caches its projected, normalized text keys and projected values. Queries, masks and attention are current. With lifetime/split, its first visit in a new compatible plan refreshes the proprioceptive suffix. A repeated visit in that plan reuses the assembled pair. Prompt or layout changes invalidate entries and episode boundaries clear them. FastWAM's native video prefill still runs. With RR_KV enabled the FastWAM arms also reuse the text encoder output within an episode; set RR_TEXT=off to measure the K/V projections alone, or RR_TEXT=on with RR_KV=off to measure the embedding alone. OpenWAM's existing prompt embedding cache stays on across all four arms. RR_KV=plan is an optional within-plan control. Both K/V and residual entries consume device memory.
 
-Read plan_hits (within-plan reuses), static_hits (cross-plan instruction reuses), projected_tokens and cache_bytes in decisions.jsonl alongside RR2D's step and chunk counts. Off arms do not instrument native token projections. A skipped transformer stack executes no internal K/V lookup, so both caches can work even when their standalone savings overlap. Compare each model's warm planning latency and LIBERO success across identical tasks, seeds, horizons and RR2D settings. To measure K/V's marginal benefit on top of RR2D, divide RR2D-only latency by combined latency. Use a fresh RR_OUTPUT for any settings or task changes. The single-episode pilot checks operation; it cannot establish a success-rate difference.
+Read plan_hits (within-plan reuses), static_hits (cross-plan instruction reuses), text_hits (FastWAM plans that skipped the text encoder), projected_tokens and cache_bytes in decisions.jsonl alongside RR2D's step and chunk counts, risk and refresh reasons. Off arms do not instrument native token projections. A skipped transformer stack executes no internal K/V lookup, so both caches can work even when their standalone savings overlap. Compare each model's warm planning latency and LIBERO success across identical tasks, seeds, horizons and RR2D settings. To measure K/V's marginal benefit on top of RR2D, divide RR2D-only latency by combined latency. Use a fresh RR_OUTPUT for any settings or task changes. The single-episode pilot checks operation; it cannot establish a success-rate difference.

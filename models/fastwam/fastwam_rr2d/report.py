@@ -27,7 +27,7 @@ def main():
     for marker in sorted(args.root.rglob("COMPLETE")):
         with marker.with_name("decisions.jsonl").open() as stream:
             run = json.loads(next(stream))
-            key = (run["mode"], run.get("kv_mode","off"), run.get("kv_refresh","split"), run["paired"], run["detail"], run["steps"], run["replan_steps"])
+            key = (run["mode"], run.get("kv_mode","off"), run.get("kv_refresh","split"), run.get("text_cache","off"), run["paired"], run["detail"], run["steps"], run["replan_steps"])
             plans, outcomes = [], []
             for line in stream:
                 r = json.loads(line)
@@ -41,12 +41,14 @@ def main():
     if not groups:
         parser.error("No COMPLETE tasks under the supplied root")
     summary = []
-    for (mode, kv_mode, refresh, paired, detail, steps, replan), tasks in groups.items():
+    for (mode, kv_mode, refresh, text, paired, detail, steps, replan), tasks in groups.items():
         plans = [p for ps, _ in tasks for p in ps]
         outcomes = [v for _, vs in tasks for v in vs]
         times = [p["wall_ms"] for p in plans if p["chunk"] > 0]
         total = len(plans) * steps
-        summary.append(dict(mode=mode, kv_mode=kv_mode, kv_refresh=refresh,
+        refreshes = [p["refresh"] for p in plans if p.get("refresh")]
+        summary.append(dict(mode=mode, kv_mode=kv_mode, kv_refresh=refresh, text_cache=text,
+                            text_hits=sum(p.get("text_hits",0) for p in plans),
                             kv_static_hits=sum(p.get("static_hits",0) for p in plans),
                             kv_plan_hits=sum(p.get("plan_hits",0) for p in plans),
                             projected_tokens=sum(p.get("projected_tokens",0) for p in plans) if kv_mode != "off" else "",
@@ -54,6 +56,8 @@ def main():
                             tasks=len(tasks), successes=sum(outcomes), episodes=len(outcomes),
                             plans=len(plans), step_fraction=sum(p["step"] for p in plans)/total,
                             chunk_fraction=sum(p["cross_chunk"] for p in plans)/total,
+                            mean_risk=np.mean([p["risk"] for p in plans if "risk" in p]) if any("risk" in p for p in plans) else "",
+                            **{"refresh_"+why: refreshes.count(why)/len(plans) for why in ("event","age","drift")},
                             mean_steady_ms=np.mean(times) if times else "",
                             p95_steady_ms=np.percentile(times,95) if times else "",
                             prefix_rmse_mean=np.mean([p["prefix_rmse"] for p in plans]) if paired else ""))

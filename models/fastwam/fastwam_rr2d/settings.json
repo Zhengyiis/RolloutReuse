@@ -1,9 +1,11 @@
 {
-  "max_age":{"step":4,"chunk":8},
-  "thresholds":{"step":[0.97,0.999,0.05,0.5],"chunk":[0.98,0.9995,0.03,0.35]},
-  "risk_weights":[0.25,0.25,0.5],"rank_weights":[1,1,1],
-  "scale":{"scene":1,"obs":0.5,"translation":0.1,"rotation":0.2,"gripper":0.3},
-  "task_priors":{},"default_prior":0.5,"event_limit":1,"gripper_event":0.35,
-  "max_sigma_gap":0.15,"first_steps":1,"last_steps":2,"sample_tokens":32,
-  "trace_error_budget":0.1
+  "max_age":{"step":3,"chunk":8},
+  "budget":{"step":[0.0,0.2],"chunk":[0.15,0.5]},
+  "gate":{"step":[0.9,4.0],"chunk":[0.9,4.0]},
+  "risk_weights":[0.4,0.2,0.4],"fixed_risk":0.0,
+  "scale":{"active":0.15,"obs":0.4,"translation":0.04,"rotation":0.2,"gripper":0.02},
+  "task_priors":{},"default_prior":0.25,"phase_decay":0.5,"active_threshold":0.25,
+  "gripper_event":0.015,"event_limit":3.0,"drift_limit":4.0,
+  "max_sigma_gap":0.15,"first_steps":0,"last_steps":2,"sample_tokens":32,
+  "residual_error_limit":0.6
 }

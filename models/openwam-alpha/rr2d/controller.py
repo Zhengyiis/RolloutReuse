@@ -1,8 +1,8 @@
 """Bind the LIBERO state layout used by openwam-alpha."""
 from rollout_reuse.controller import Controller as ResidualController
-from rollout_reuse.controller import relative, sample, similarity
+from rollout_reuse.controller import compare, fingerprint, relative, sample, similarity
 
-__all__ = ["Controller", "relative", "sample", "similarity"]
+__all__ = ["Controller", "compare", "fingerprint", "relative", "sample", "similarity"]
 
 
 class Controller(ResidualController):

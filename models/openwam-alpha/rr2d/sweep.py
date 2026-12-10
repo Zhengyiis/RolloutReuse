@@ -17,48 +17,30 @@ def load(path):
     return json.loads(path.read_text())
 
 
-def fit_step(trace, budget):
-    rows = [json.loads(line) for line in trace.open()]
-    episode = min(r["episode"] for r in rows if r["kind"] == "pair")
-    pairs = [r for r in rows if r["kind"] == "pair" and r["episode"] == episode
-             and r["axis"] == "step" and r["gap"] == 1 and r["chunk"] > 0
-             and 1 <= r["k"] <= 7]
-    choices = []
-    for cosine in (.95, .98, .99, .999):
-        for deviation in (1, 1.5, 2, 2.5, 3, 4, 5):
-            errors = sorted(max(r["video_error"], r["action_error"]) for r in pairs
-                            if r["cos"] >= cosine and r["dev"] <= deviation)
-            if len(errors) >= 10:
-                from math import ceil
-                p95 = errors[ceil(.95 * len(errors)) - 1]
-                if p95 <= budget:
-                    choices.append((len(errors), -p95, cosine, -deviation))
-    return max(choices) if choices else None
-
-
 def init(a):
+    """Write matched policies: dense, C3ache-style fixed schedules, each axis alone and RR2D."""
     base = load(a.base)
     configs = {}
-    def add(name, mode, last, age, cos, dev):
+    def add(name, mode, **changes):
         cfg = copy.deepcopy(base)
-        cfg.update(first_steps=1, last_steps=last)
-        cfg["max_age"].update(step=age, chunk=1)
-        cfg["thresholds"]["step"] = [cos, cos, dev, dev]
+        for key, value in changes.items():
+            if isinstance(value, dict):
+                cfg[key].update(value)
+            else:
+                cfg[key] = value
         configs[name] = {"mode": mode, "config": cfg}
-    add("baseline", "baseline", 8, 2, .95, 1.5)
-    add("k1", "cross_step", 8, 2, .95, 1.5)
-    add("wider_window", "cross_step", 2, 2, .95, 1.5)
-    add("aggressive", "cross_step", 2, 3, .95, 4)
-    configs["aggressive"]["config"]["max_sigma_gap"] = .30
+    add("baseline", "baseline")
+    # Fixed schedules without a sigma-mass limit: every step before the protected tail is cached.
+    for cached, tail in ((7, 3), (8, 2)):
+        for refresh in (4, 8):
+            add(f"c3ache_s{cached}_t{refresh}", "cross_chunk", last_steps=tail,
+                max_age={"chunk": refresh}, budget={"chunk": [1.0, 1.0]})
+    add("cross_step", "cross_step")
+    add("fixed_2d", "fixed_2d")
+    add("adaptive_2d", "adaptive_2d")
     for budget in a.budgets:
-        if not a.trace:
-            raise SystemExit("--budgets requires --trace")
-        fit = fit_step(a.trace, budget)
-        name = f"budget_{budget:g}"
-        n, neg_p95, cos, neg_dev = fit or (0, 0, .95, -1)
-        add(name, "cross_step", 2, 2 if fit else 1, cos, -neg_dev)
-        configs[name]["config"]["trace_error_budget"] = budget
-        print(f"{name}: accepted={n} training pairs, p95={-neg_p95 if fit else None}, gate={cos}/{-neg_dev}, enabled={bool(fit)}")
+        low = min(base["budget"]["chunk"][0], budget)
+        add(f"adaptive_b{budget:g}", "adaptive_2d", budget={"chunk": [low, budget]})
     with a.spec.open("x") as f:
         json.dump(configs, f, indent=2)
 
@@ -118,8 +100,8 @@ if __name__ == "__main__":
     p = sub.add_parser("init")
     p.add_argument("--base", type=Path, required=True)
     p.add_argument("--spec", type=Path, required=True)
-    p.add_argument("--trace", type=Path)
-    p.add_argument("--budgets", type=float, nargs="+", default=[])
+    p.add_argument("--budgets", type=float, nargs="+", default=[],
+                   help="Additional adaptive policies with this low-risk chunk budget (sigma mass)")
     p = sub.add_parser("run")
     p.add_argument("--spec", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)

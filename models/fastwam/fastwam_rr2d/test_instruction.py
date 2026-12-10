@@ -12,7 +12,7 @@ from fastwam.models.wan22.fastwam import FastWAM
 from fastwam.models.wan22.mot import MoT
 from fastwam.models.wan22.wan_video_dit import WanVideoDiT
 from .adapter import attach
-from .instruction import instruction_cache
+from .instruction import instruction_cache, prompt_cache
 
 
 def tiny_policy():
@@ -38,8 +38,7 @@ def test_instruction_and_residual(refresh):
     model = tiny_policy()
     image = torch.zeros(1,3,16,16)
     cfg = json.loads(Path(__file__).with_name("settings.json").read_text())
-    cfg["thresholds"] = {axis: [-1,-1,1e6,1e6] for axis in ("step","chunk")}
-    cfg.update(max_sigma_gap=1, event_limit=1e6, gripper_event=1e6)
+    cfg.update(gate=None, max_sigma_gap=1, event_limit=1e6, gripper_event=1e6)
     def rollout(mode, residual):
         state = dict(detail=False, kv_active=True)
         rr = attach(model, "cross_chunk", cfg, state, None) if residual else nullcontext()
@@ -73,3 +72,26 @@ def test_instruction_and_residual(refresh):
             assert stats[1]["static_hits"] == (4 if mode == "lifetime" else 0)
             assert stats[1]["projected_tokens"] == (4 if mode == "lifetime" and refresh == "split" else 28)
             assert stats[1]["plan_hits"] > 0
+
+
+@torch.no_grad()
+def test_static_scene_reuse_and_prompt_cache():
+    """With an unchanged observation and the shared noise seed, bank reuse reproduces dense actions."""
+    model = tiny_policy()
+    cfg = json.loads(Path(__file__).with_name("settings.json").read_text())
+    cfg["budget"]["step"] = [0, 0]
+    args = dict(prompt="A", input_image=torch.zeros(1,3,16,16), action_horizon=5,
+                proprio=torch.zeros(8), seed=42, num_inference_steps=10)
+    dense = model.infer_action(**args)["action"]
+    encoded = []
+    encode = model.encode_prompt
+    model.encode_prompt = lambda prompt: encoded.append(prompt) or encode(prompt)
+    state = dict(detail=False)
+    with prompt_cache(model, True, state) as text, attach(model, "adaptive_2d", cfg, state, None):
+        for plan in range(4):
+            state.update(counts=Counter(), instruction="A", proprio=torch.zeros(8))
+            action = model.infer_action(**args)["action"]
+            torch.testing.assert_close(action, dense, atol=1e-5, rtol=1e-4)
+            assert state["counts"]["chunk"] == (0 if plan == 0 else state["rr"]["planned_chunk"])
+            assert plan == 0 or state["counts"]["chunk"] >= 5
+    assert encoded == ["A"] and text == dict(text_hits=3, text_misses=1)

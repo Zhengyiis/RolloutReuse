@@ -1,15 +1,17 @@
-"""Aggregate a small matched pilot and fit initial gates on dense training episodes."""
+"""Aggregate a small matched pilot and fit risk scales and reuse limits on dense training episodes."""
 import argparse,json
 from pathlib import Path
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 from matplotlib.colors import ListedColormap
+from rollout_reuse.calibration import fit
 
 
 def report(dirs,out):
     out.mkdir(parents=True,exist_ok=True)
     pairs=[]
+    trace_plans=[]
     summary=[]
     for d in dirs:
         data=pd.read_json(d/'decisions.jsonl',lines=True)
@@ -27,7 +29,9 @@ def report(dirs,out):
                       projected_tokens=plans.projected_tokens.sum() if 'projected_tokens' in plans else '',
                       client_mean_ms=client.ms.mean(),client_p95_ms=client.ms.quantile(.95),run=d.name,episodes=len(results['trials']),successes=results['successes'],
                       plans=len(plans),steady_plan_ms=steady.wall_ms.mean(),steady_p95_ms=steady.wall_ms.quantile(.95),
-                      peak_mib=plans.peak_bytes.max()/2**20,**(counts.sum()/counts.sum().sum()).to_dict()))
+                      peak_mib=plans.peak_bytes.max()/2**20,**(counts.sum()/counts.sum().sum()).to_dict(),
+                      mean_risk=plans.risk.mean() if 'risk' in plans else '',
+                      **{'refresh_'+why:(plans.refresh==why).mean() if 'refresh' in plans else 0 for why in ('event','age','drift')}))
         if 'step' in data.kind.values:
             steps=data[data.kind=='step'].copy()
             steps=steps[steps.episode==steps.episode.min()]
@@ -41,7 +45,9 @@ def report(dirs,out):
             chunks[['tau_step','tau_chunk']].plot(ax=axs[2])
             fig.savefig(out/(d.name+'-decisions.png'));plt.close(fig)
             steps.groupby('mode')[['fingerprint_ms','validation_ms','compute_or_add_ms']].mean().to_csv(out/(d.name+'-timings.csv'))
-        if 'pair' in data.kind.values:pairs.append(data[data.kind=='pair'])
+        if 'pair' in data.kind.values:
+            pairs.append(data[data.kind=='pair'])
+            trace_plans.append(plans)
     pd.DataFrame(summary).to_csv(out/'evaluation.csv',index=False)
     if not pairs:return
     p=pd.concat(pairs).copy()
@@ -57,21 +63,17 @@ def report(dirs,out):
     for axis,g in p.groupby('axis'):ax.scatter(g.V,g.error,s=3,alpha=.2,label=axis)
     ax.set(xlabel='Physical change score',ylabel='Maximum stream relative L2');ax.legend()
     fig.savefig(out/'physical_change_vs_residual_error.png');plt.close(fig)
-    p[['error','D','scene','obs_change','translation','rotation','gripper']].corr(method='spearman').to_csv(out/'association.csv')
+    p[['error','D','scene','active','obs_change','translation','rotation','gripper']].corr(method='spearman').to_csv(out/'association.csv')
     cfg=json.loads(Path(__file__).with_name('settings.json').read_text())
     train=p[p.episode==p.episode.min()]
-    chunks=train.drop_duplicates(['task','chunk'])
-    for key,col in [('scene','scene'),('obs','obs_change'),('translation','translation'),('rotation','rotation'),('gripper','gripper')]:
-        cfg['scale'][key]=max(float(chunks[col].quantile(.95)),1e-5)
-    for axis,g in train.groupby('axis'):
-        best=0
-        for cos in [.95,.98,.99,.999]:
-            for dev in [.05,.1,.25,.5,1]:
-                accepted=g[(g.cos>=cos)&(g.dev<=dev)]
-                if len(accepted)>=10 and len(accepted)>best and accepted.error.quantile(.95)<=cfg['trace_error_budget']:
-                    best=len(accepted)
-                    cfg['thresholds'][axis]=[cos,max(.9999,cos),dev*.25,dev]
-        if not best:cfg['max_age'][axis]=1
+    stream=cfg.get('calibration_stream','action')
+    error=train.error if stream=='max' else train[stream+'_error']
+    rows={'step':[],'chunk':[]}
+    for axis,gap,k,value in zip(train.axis,train.gap,train.k,error):rows[axis].append((gap,k,value))
+    chunks=pd.concat(trace_plans)
+    chunks=chunks[chunks.episode==chunks.episode.min()]
+    steps=int(chunks[['full_count','step_count','chunk_count']].iloc[0].sum())
+    pd.DataFrame(fit(cfg,chunks.to_dict('records'),rows,steps)).to_csv(out/'calibration_fit.csv',index=False)
     (out/'calibration_stats.json').write_text(json.dumps(cfg,indent=2))
 
 

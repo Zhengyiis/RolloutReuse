@@ -3,7 +3,7 @@ from contextlib import ExitStack, contextmanager
 from functools import wraps
 from time import perf_counter
 import torch
-from .controller import Controller, sample, relative, similarity
+from .controller import Controller, compare, fingerprint, sample, relative, similarity
 
 
 @contextmanager
@@ -40,20 +40,24 @@ def attach(model, mode, cfg, state, emit):
                 z=state.pop('obs_latent')
                 signature=(state['instruction'],ts,state['deltas'],tuple(x.shape),x.dtype,x.device,
                            tuple(z.shape),tuple(kw['action_context'].shape),tuple(kw['action_attention_mask'].shape))
-                ctrl.begin(signature,z,torch.as_tensor(state['proprio'],device=x.device),state['instruction'])
+                # Sigma decrements weight each step by its share of the denoising path.
+                ctrl.begin(signature,z,torch.as_tensor(state['proprio'],device=x.device),state['instruction'],
+                           weights=state['deltas'])
             def timestamp():
                 if x.is_cuda:
                     torch.cuda.synchronize(x.device)
                 return perf_counter()
             detail = state['detail']
             start = timestamp() if detail else None
-            fp=(sample(x,cfg['sample_tokens']),x.float().mean(dim=1).flatten(),*ctrl.condition)
+            fp=fingerprint((x,),cfg['sample_tokens'])
             sigma=(ts[k]/model.infer_action_scheduler.num_train_timesteps,)
             after_fp = timestamp() if detail else None
             entry,axis,info=ctrl.choose(k,sigma,fp,len(ts))
-            if mode=='trace':entry,axis=None,'full'
+            if k==0:
+                state['rr']=dict(ctrl.meta)
             after_validation = timestamp() if detail else None
             if entry is None:
+                axis='full'
                 y=fn(**kw)
                 entry=ctrl.store(k,sigma,fp,(x,),(y,))
             else:
@@ -67,10 +71,10 @@ def attach(model, mode, cfg, state, emit):
                         key=(ctrl.c,k-gap) if dim=='step' else (ctrl.c-gap,k)
                         if key in ctrl.history:
                             old,oldfp=ctrl.history[key]
-                            sim=[similarity(a,b) for a,b in zip(fp,oldfp)]
+                            cos,dev=compare(fp,oldfp)
                             emit('pair',chunk=ctrl.c,k=k,axis=dim,gap=gap,error=float(relative(old,r)),
-                                 cosine=float(similarity(r,old)[0]),input_cos=min(float(i) for i,j in sim),
-                                 dev=max(float(j) for i,j in sim),**ctrl.meta)
+                                 cosine=float(similarity(r,old)[0]),input_cos=float(cos),
+                                 dev=float(dev),**ctrl.meta)
                 ctrl.history[ctrl.c,k]=r,fp
                 ctrl.history.pop((ctrl.c-9,k),None)
             if state['detail']:

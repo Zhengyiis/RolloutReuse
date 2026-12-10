@@ -5,9 +5,9 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "rollout-reuse"
 version = "0.1.0"
-description = "Inference-time temporal residual reuse and instruction K/V caching for world action models"
+description = "Inference-time two-axis residual reuse and instruction K/V caching for world action models"
 requires-python = ">=3.10"
-dependencies = ["torch>=2.7"]
+dependencies = ["torch>=2.7", "numpy"]
 
 [tool.setuptools]
 packages = ["rollout_reuse"]

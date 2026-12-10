@@ -9,10 +9,10 @@ export DIFFSYNTH_MODEL_BASE_PATH="${DIFFSYNTH_MODEL_BASE_PATH:-$PWD/checkpoints}
 for mode in ${RR_MODES:-baseline}; do
     for suite in ${RR_SUITES:-libero_spatial}; do
         for task in ${RR_TASKS:-0}; do
-            out="$RR_OUTPUT/$mode/$suite/task$task"
-            if [[ ${RR_KV:-off} != off ]]; then
-                out="$RR_OUTPUT/$mode/kv-${RR_KV}-${RR_KV_REFRESH:-split}/$suite/task$task"
-            fi
+            variant=""
+            if [[ ${RR_KV:-off} != off ]]; then variant="/kv-${RR_KV}-${RR_KV_REFRESH:-split}"; fi
+            if [[ -n ${RR_TEXT:-} ]]; then variant="$variant/text-$RR_TEXT"; fi
+            out="$RR_OUTPUT/$mode$variant/$suite/task$task"
             if [[ -f "$out/COMPLETE" ]]; then continue; fi
             mkdir -p "$out"
             RR_MODE="$mode" python -m fastwam_rr2d.run \

@@ -8,6 +8,34 @@ from rollout_reuse.conditioning_kv import Cache, Config
 
 
 @contextmanager
+def prompt_cache(model, enabled, state):
+    """Encode each instruction once per episode and return the same embedding on later plans."""
+    if not enabled:
+        yield None
+        return
+    if type(model).__name__ != "FastWAM":
+        raise ValueError("Instruction embedding reuse requires the original FastWAM policy")
+    encode = model.encode_prompt
+    memo = {}
+    stats = dict(text_hits=0, text_misses=0)
+
+    @wraps(encode)
+    def encode_prompt(prompt):
+        if state.get("reference") or not isinstance(prompt, str) or model.training:
+            return encode(prompt)
+        if prompt not in memo:
+            memo.clear()
+            memo[prompt] = encode(prompt)
+            stats["text_misses"] += 1
+        else:
+            stats["text_hits"] += 1
+        return memo[prompt]
+
+    with patch.object(model, "encode_prompt", encode_prompt):
+        yield stats
+
+
+@contextmanager
 def instruction_cache(model, mode, refresh, state):
     if mode == "off":
         yield None

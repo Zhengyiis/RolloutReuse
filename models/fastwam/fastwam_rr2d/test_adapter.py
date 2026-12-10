@@ -6,6 +6,7 @@ import unittest
 import torch
 
 from .adapter import attach
+from .instruction import prompt_cache
 
 
 class Scheduler:
@@ -25,12 +26,19 @@ class Stack:
 
 
 class FastWAM:
+    training = False
+
     def __init__(self):
         self.mot = Stack()
         self.infer_action_scheduler = Scheduler()
+        self.encoded = []
 
     def _encode_input_image_latents_tensor(self, x):
         return x
+
+    def encode_prompt(self, prompt):
+        self.encoded.append(prompt)
+        return torch.full((1, 2, 3), float(len(prompt))), torch.ones(1, 2, dtype=torch.bool)
 
 
 class TestIntegration(unittest.TestCase):
@@ -56,11 +64,36 @@ class TestIntegration(unittest.TestCase):
                             self.assertTrue(torch.equal(y, x+2))
                         count = state["counts"]
                         self.assertEqual(count["full"], model.mot.calls - calls)
-                        if plan != 1 or mode == "trace":
+                        self.assertEqual(sum(count.values()), 10)
+                        # The first plan is dense. A gripper jump forces a dense plan only
+                        # for the adaptive controller; fixed schedules keep their pattern.
+                        dense = plan == 0 or mode == "trace" or (plan == 2 and mode == "adaptive_2d")
+                        if dense:
                             self.assertEqual(count["full"], 10)
                         else:
                             self.assertLess(count["full"], 10)
-                            if mode.startswith("cross_"):
-                                self.assertGreater(count[mode.split("_")[1]], 0)
+                            for axis in ("step", "chunk"):
+                                if mode == "cross_" + axis:
+                                    self.assertEqual(count[axis], 10 - count["full"])
+                        self.assertEqual(state["rr"]["refresh"],
+                                         "warmup" if plan == 0 else "event" if plan == 2 and mode == "adaptive_2d" else None)
                 self.assertNotIn("forward_action_with_video_cache_tensor", vars(model.mot))
                 self.assertEqual(any(k == "pair" for k, _ in rows), mode == "trace")
+                json.dumps([kw for _, kw in rows], allow_nan=False)
+
+    def test_prompt_cache(self):
+        model = FastWAM()
+        state = {}
+        with prompt_cache(model, True, state) as stats:
+            first = model.encode_prompt("A")
+            self.assertIs(model.encode_prompt("A"), first)
+            state["reference"] = True
+            self.assertIsNot(model.encode_prompt("A"), first)
+            state["reference"] = False
+            other = model.encode_prompt("BB")
+            self.assertFalse(torch.equal(other[0], first[0]))
+            self.assertEqual(stats, dict(text_hits=1, text_misses=2))
+        self.assertEqual(model.encoded, ["A", "A", "BB"])
+        self.assertNotIn("encode_prompt", vars(model))
+        with prompt_cache(model, False, state) as stats:
+            self.assertIsNone(stats)

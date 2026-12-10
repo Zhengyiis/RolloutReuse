@@ -14,7 +14,7 @@ import numpy as np
 import torch
 
 from .adapter import attach
-from .instruction import instruction_cache
+from .instruction import instruction_cache, prompt_cache
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "experiments/libero"))
@@ -28,6 +28,10 @@ def main(cfg):
         raise ValueError(f"Unknown mode {mode}")
     kv_mode = os.environ.get("RR_KV", "off")
     refresh = os.environ.get("RR_KV_REFRESH", "split")
+    # The instruction cache also reuses the text-encoder output unless RR_TEXT=off.
+    text_mode = os.environ.get("RR_TEXT", "off" if kv_mode == "off" else "on")
+    if text_mode not in {"on", "off"}:
+        raise ValueError("Expected RR_TEXT=on|off")
     atol = float(os.environ.get("RR_PAIR_ATOL", "0"))
     if not math.isfinite(atol) or atol < 0:
         raise ValueError("RR_PAIR_ATOL must be finite and nonnegative")
@@ -46,7 +50,7 @@ def main(cfg):
         def write(kind, **fields):
             print(json.dumps(dict(kind=kind, **fields), allow_nan=False), file=stream)
 
-        write("run", mode=mode, kv_mode=kv_mode, kv_refresh=refresh, pair_atol=atol, paired=paired, detail=detail, settings=settings,
+        write("run", mode=mode, kv_mode=kv_mode, kv_refresh=refresh, text_cache=text_mode, pair_atol=atol, paired=paired, detail=detail, settings=settings,
               suite=ev.task_suite_name, task=ev.task_id, seed=cfg.seed, checkpoint=str(cfg.ckpt),
               steps=int(ev.num_inference_steps), replan_steps=int(ev.replan_steps))
         def run_episode(**kwargs):
@@ -59,7 +63,8 @@ def main(cfg):
 
             def measured(**args):
                 nonlocal chunk
-                state.update(counts=Counter(), instruction=args["task_description"])
+                state.update(counts=Counter(), instruction=args["task_description"], rr={})
+                text_before = dict(text) if text is not None else {}
                 if mode != "baseline":
                     state["proprio"] = evaluator._extract_sim_state(args["obs"])
                 device = torch.device(args["model_device"])
@@ -83,6 +88,8 @@ def main(cfg):
                     if not state["kv_encoded"] or not kv.stats["kv_projection_pairs"] and not kv.stats["static_hits"]:
                         raise RuntimeError("Instruction K/V did not visit the expected model path")
                     kv_stats = kv.report()
+                if text is not None:
+                    kv_stats.update({name: value - text_before[name] for name, value in text.items()})
                 counts = state["counts"]
                 if mode == "baseline":
                     counts["full"] = int(ev.num_inference_steps)
@@ -102,12 +109,14 @@ def main(cfg):
                     if (chunk == 0 or mode in {"baseline", "trace"}) and not (max_error <= (atol if kv_mode != "off" else 0.0)):
                         raise RuntimeError(f"Dense equivalence failed in episode {idx}, plan {chunk}, max error {max_error}")
                 emit("plan", chunk=chunk, wall_ms=ms, peak_allocated_bytes=peak, full=counts["full"], step=counts["step"],
-                     cross_chunk=counts["chunk"], **kv_stats, **comparison)
+                     cross_chunk=counts["chunk"], **state["rr"], **kv_stats, **comparison)
                 chunk += 1
                 return result
 
             context = nullcontext() if mode == "baseline" else attach(model, mode, settings, state, emit)
-            with instruction_cache(model, kv_mode, refresh, state) as kv, context, patch.object(evaluator, "_predict_action_chunk", measured):
+            with prompt_cache(model, text_mode == "on", state) as text, \
+                    instruction_cache(model, kv_mode, refresh, state) as kv, context, \
+                    patch.object(evaluator, "_predict_action_chunk", measured):
                 result = episode(**kwargs)
             emit("episode", success=bool(result[0]), plans=chunk)
             return result

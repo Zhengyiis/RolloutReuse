@@ -96,8 +96,7 @@ def test_combined_model(monkeypatch, refresh):
         log = io.StringIO()
         cfg = json.loads(Path(__file__).with_name("settings.json").read_text())
         # Exercise the actual skip path regardless of production calibration.
-        cfg["thresholds"] = {axis: [-1,-1,1e6,1e6] for axis in ("step","chunk")}
-        cfg.update(max_sigma_gap=1, event_limit=1e6, gripper_event=1e6)
+        cfg.update(gate=None, max_sigma_gap=1, event_limit=1e6, gripper_event=1e6)
         monkeypatch.setenv("RR_KV", "off" if kv == "disabled" else kv)
         install(server, mode, cfg, log)
         outputs = []
@@ -115,3 +114,24 @@ def test_combined_model(monkeypatch, refresh):
     torch.testing.assert_close(combined, residual, atol=3e-6, rtol=3e-5)
     assert rows[1]["chunk_count"] > 0 and rows[1]["static_hits"] > 0 and rows[1]["plan_hits"] > 0
     assert all(rows[i]["static_hits"] == 0 for i in (0,2,3))
+
+
+def test_static_scene_reuse(monkeypatch):
+    """With an unchanged observation and the shared noise seed, bank reuse reproduces dense actions."""
+    monkeypatch.setenv("RR_KV", "off")
+    def run(mode):
+        engine = small_engine("disabled", "split")
+        server = SimpleNamespace(engine=engine, reset=lambda: None)
+        log = io.StringIO()
+        cfg = json.loads(Path(__file__).with_name("settings.json").read_text())
+        cfg["budget"]["step"] = [0, 0]
+        install(server, mode, cfg, log)
+        server.reset()
+        actions = [torch.as_tensor(engine.generate(dict(prompt="A", seed=42, proprio=[0.]*10))["actions"])
+                   for _ in range(4)]
+        return torch.stack(actions), [json.loads(s) for s in log.getvalue().splitlines()]
+    dense, _ = run("baseline")
+    cached, rows = run("adaptive_2d")
+    torch.testing.assert_close(cached, dense, atol=1e-5, rtol=1e-4)
+    assert [r["refresh"] for r in rows] == ["warmup", None, None, None]
+    assert all(r["chunk_count"] == r["planned_chunk"] > 0 for r in rows[1:])
