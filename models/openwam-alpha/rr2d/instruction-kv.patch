@@ -1,0 +1,192 @@
+diff --git a/configs/deploy.yaml b/configs/deploy.yaml
+index 5868867..39379db 100644
+--- a/configs/deploy.yaml
++++ b/configs/deploy.yaml
+@@ -49,6 +49,17 @@ optimization:
+       torch_mode: reduce-overhead
+       dynamic: false           # Fixed-shape trimodal MoT-loop compile for tri_system_joint_self_attn
+ 
++  conditioning_kv_cache:
++    enabled: false            # Opt in for the Wan TI2V policy
++    mode: lifetime           # disabled | plan | lifetime
++    storage: inplace         # concat | inplace
++    reset_on_episode: true
++    lazy_init: true
++    max_cache_mib: null
++    profiling: false
++    verify: false             # Compare K/V bits with native full-context projections
++    dynamic_projection: split # split | full (GEMM shape control)
++
+   prompt_embed_cache:
+     enabled: true             # false = skip prompt -> text embedding caching entirely
+     maxsize: 32               # LRU cap for prompt -> text embeddings cache
+diff --git a/openwam/deploy/engine.py b/openwam/deploy/engine.py
+index da92b04..574972c 100644
+--- a/openwam/deploy/engine.py
++++ b/openwam/deploy/engine.py
+@@ -118,6 +118,48 @@ class JointInferenceEngine(BaseInferenceEngine):
+         self._init_optimizations()
+         self._init_cfg()
+ 
++        self.conditioning_runtime = None
++        section = getattr(getattr(cfg, "optimization", None), "conditioning_kv_cache", None)
++        if section and section.get("enabled", False) and section.get("mode") != "disabled":
++            from functools import partial
++            from openwam.model.conditioning_kv import Config, Runtime
++
++            arch = self.architecture
++            if (type(arch.video_backbone).__name__ == "Wan22Ti2v"
++                    and type(arch).__name__ == "DualSystemSelfAttnArchitecture"
++                    and getattr(arch.action_backbone, "variant", None) == "joint_self_attn"
++                    and self._cfg_scale == 1.0):
++                runtime = Runtime(Config(**dict(section)))
++                modules = [block.cross_attn for block in arch.video_backbone.dit.blocks]
++                if arch.action_backbone is not None:
++                    for block in arch.action_backbone.blocks:
++                        modules.append(getattr(block, "context_attn", block.cross_attn))
++                for module in modules:
++                    module._conditioning_kv_runtime = runtime
++                    if runtime.config.profiling:
++                        runtime.instrument(module, "cross_attention_ms", arch.device)
++                if runtime.config.profiling:
++                    runtime.instrument(arch, "dit_ms", arch.device)
++                arch._conditioning_kv_runtime = runtime
++                self.conditioning_runtime = runtime
++                self.generate = partial(self._generate_with_conditioning_cache, self.generate)
++            else:
++                raise ValueError("Conditioning K/V cache requires the paired Wan22Ti2v policy with unit CFG")
++
++    def _generate_with_conditioning_cache(self, generate, conditions):
++        runtime = self.conditioning_runtime
++        device = self.architecture.device
++        stream = torch.cuda.current_stream(device).cuda_stream if device.type == "cuda" else None
++        with runtime.begin_plan((id(self.architecture), conditions.get("prompt", ""), device, stream,
++                                 torch.is_inference_mode_enabled(), torch.get_float32_matmul_precision())) as cache:
++            if runtime.config.profiling:
++                with cache.measure("engine_planning_ms", device):
++                    result = generate(conditions)
++            else:
++                result = generate(conditions)
++            result["conditioning_kv_stats"] = cache.report()
++            return result
++
+     def _filter_architecture_generate_kwargs(self, kwargs: dict[str, Any]) -> dict[str, Any]:
+         """Drop deploy-only kwargs the architecture's generate() cannot consume."""
+ 
+diff --git a/openwam/deploy/policy.py b/openwam/deploy/policy.py
+index 134ca46..60ec295 100644
+--- a/openwam/deploy/policy.py
++++ b/openwam/deploy/policy.py
+@@ -76,6 +76,9 @@ class WAMPolicy:
+     def reset(self):
+         """Clear executor state between episodes."""
+         self._executor.reset()
++        runtime = getattr(self.engine, "conditioning_runtime", None)
++        if runtime is not None:
++            runtime.begin_episode()
+ 
+     def shutdown(self):
+         """Release executor resources (background threads in async mode)."""
+diff --git a/openwam/model/action_backbone/separate_action_dit.py b/openwam/model/action_backbone/separate_action_dit.py
+index ab355d0..4a9eed0 100644
+--- a/openwam/model/action_backbone/separate_action_dit.py
++++ b/openwam/model/action_backbone/separate_action_dit.py
+@@ -163,12 +163,15 @@ class BridgeCrossAttention(nn.Module):
+ 
+     def forward(self, x_action: torch.Tensor, x_video: torch.Tensor, ctx_mask: Optional[torch.Tensor] = None):
+         q = self.norm_q(self.q(x_action))
+-        k = self.norm_k(self.k(x_video))
+-        v = self.v(x_video)
+-
++        runtime = getattr(self, "_conditioning_kv_runtime", None)
++        if runtime is None:
++            k = self.norm_k(self.k(x_video))
++            v = self.v(x_video)
++            k = rearrange(k, "b s (n d) -> b n s d", n=self.num_heads)
++            v = rearrange(v, "b s (n d) -> b n s d", n=self.num_heads)
++        else:
++            k, v = runtime.project(self, x_video, heads=True)
+         q = rearrange(q, "b s (n d) -> b n s d", n=self.num_heads)
+-        k = rearrange(k, "b s (n d) -> b n s d", n=self.num_heads)
+-        v = rearrange(v, "b s (n d) -> b n s d", n=self.num_heads)
+         if ctx_mask is None:
+             x = get_attention_fn()(q, k, v)
+         else:
+diff --git a/openwam/model/architectures/base.py b/openwam/model/architectures/base.py
+index 4b5ab9c..9978ea7 100644
+--- a/openwam/model/architectures/base.py
++++ b/openwam/model/architectures/base.py
+@@ -566,7 +566,12 @@ class BaseWAMArchitecture(ABC, nn.Module):
+         pipeline_inputs = dict(pipeline_inputs)
+         sample_mask = pipeline_inputs.pop("_proprio_sample_mask", None)
+ 
+-        if not bool(getattr(self, "_use_proprioception_context", False)):
++        enabled = bool(getattr(self, "_use_proprioception_context", False))
++        runtime = getattr(self, "_conditioning_kv_runtime", None)
++        if runtime is not None and runtime.active.get() is not None:
++            runtime.active.get().bind_context(pipeline_inputs, enabled)
++
++        if not enabled:
+             return pipeline_inputs
+         if self.proprio_encoder is None:
+             raise RuntimeError("proprio context is enabled but proprio_encoder is not initialized.")
+diff --git a/openwam/model/conditioning_kv.py b/openwam/model/conditioning_kv.py
+new file mode 100644
+--- /dev/null
++++ b/openwam/model/conditioning_kv.py
+@@ -0,0 +1,2 @@
++"""Instruction K/V cache shared with the FastWAM adapter."""
++from rollout_reuse.conditioning_kv import Cache, Config, Runtime
+diff --git a/openwam/model/kernels/fused_blocks.py b/openwam/model/kernels/fused_blocks.py
+index c62cf1b..adef49b 100644
+--- a/openwam/model/kernels/fused_blocks.py
++++ b/openwam/model/kernels/fused_blocks.py
+@@ -223,8 +223,12 @@ def wan_post(block, residual_x, gate_msa, shift_mlp, scale_mlp, gate_mlp, attn_o
+         float(block.norm3.eps),
+         float(ca.norm_q.eps),
+     )
+-    ck = ca.norm_k(ca.k(context))
+-    cv = ca.v(context)
++    runtime = getattr(ca, "_conditioning_kv_runtime", None)
++    if runtime is None:
++        ck = ca.norm_k(ca.k(context))
++        cv = ca.v(context)
++    else:
++        ck, cv = runtime.project(ca, context)
+     cx = attention(cq, ck, cv, ca.num_heads, context_mask)
+     f1, f2 = block.ffn[0], block.ffn[2]
+     return _compiled("post_b", _post_b)(
+@@ -309,8 +313,12 @@ def act_post(block, residual_x, gate_msa, shift_mlp, scale_mlp, gate_mlp, attn_o
+         float(n.eps),
+         float(ca.norm_q.eps),
+     )
+-    ck = ca.norm_k(ca.k(context))
+-    cv = ca.v(context)
++    runtime = getattr(ca, "_conditioning_kv_runtime", None)
++    if runtime is None:
++        ck = ca.norm_k(ca.k(context))
++        cv = ca.v(context)
++    else:
++        ck, cv = runtime.project(ca, context)
+     cx = attention(cq, ck, cv, ca.num_heads, text_mask)
+     f1, f2 = block.ffn[0], block.ffn[2]
+     return _compiled("act_post_b", _post_b)(
+diff --git a/openwam/model/video_backbone/wan/models/dit.py b/openwam/model/video_backbone/wan/models/dit.py
+index e8dc8b1..89773f7 100644
+--- a/openwam/model/video_backbone/wan/models/dit.py
++++ b/openwam/model/video_backbone/wan/models/dit.py
+@@ -207,8 +207,12 @@ class CrossAttention(nn.Module):
+         else:
+             ctx = y
+         q = self.norm_q(self.q(x))
+-        k = self.norm_k(self.k(ctx))
+-        v = self.v(ctx)
++        runtime = getattr(self, "_conditioning_kv_runtime", None)
++        if runtime is None:
++            k = self.norm_k(self.k(ctx))
++            v = self.v(ctx)
++        else:
++            k, v = runtime.project(self, ctx)
+         x = self.attn(q, k, v, attn_mask=ctx_mask)
+         if self.has_image_input:
+             k_img = self.norm_k_img(self.k_img(img))
