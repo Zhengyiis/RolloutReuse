@@ -11,10 +11,12 @@ case "$horizon" in 8|16|32) ;; *) echo "Expected horizon 8, 16 or 32"; exit 2;; 
 run=${2:-$data/rr-h$horizon}
 mkdir "$run"
 run=$(cd "$run" && pwd)
-port=${PORT:-8931}
 export CUDA_VISIBLE_DEVICES=0 MUJOCO_GL=egl PYOPENGL_PLATFORM=egl MUJOCO_EGL_DEVICE_ID=0 OPENWAM_COMPILE_BLOCKS=0
 export PYTHONPATH="$PWD:$LIBERO_PATH:${PYTHONPATH:-}"
-"$py" -c 'import socket,sys; s=socket.socket(); s.bind(("127.0.0.1",int(sys.argv[1]))); s.close()' "$port"
+port=$("$py" -c 'import socket,sys
+with socket.socket() as sock:
+    sock.bind(("127.0.0.1", int(sys.argv[1])))
+    print(sock.getsockname()[1])' "${PORT:-0}")
 export RR_LOG="$run/decisions.jsonl"
 export RR_MODE=${RR_MODE:-baseline}
 echo "$horizon" > "$run/horizon.txt"
